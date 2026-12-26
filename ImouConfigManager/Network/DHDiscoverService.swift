@@ -35,7 +35,7 @@ final class DHDiscoverService: ObservableObject {
         isScanning = false
     }
 
-    private func performTwoRoundSweep(subnet: LocalNetworkInfo) async {
+    nonisolated private func performTwoRoundSweep(subnet: LocalNetworkInfo) async {
         let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard sock >= 0 else { return }
         defer { close(sock) }
@@ -191,7 +191,7 @@ final class DHDiscoverService: ObservableObject {
         }.value
     }
 
-    private static func sendDhipCommandAndWaitReply(
+    nonisolated private static func sendDhipCommandAndWaitReply(
         payload: [String: Any],
         targetIP: String,
         timeoutSec: Double
@@ -240,7 +240,7 @@ final class DHDiscoverService: ObservableObject {
 
     // MARK: - Packet Builders & Parsers
 
-    static func buildDhipSearchPacket() -> Data {
+    nonisolated static func buildDhipSearchPacket() -> Data {
         let jsonDict: [String: Any] = [
             "method": "DHDiscover.search",
             "params": ["mac": "", "uni": 0]
@@ -248,7 +248,7 @@ final class DHDiscoverService: ObservableObject {
         return buildDhipPacket(jsonDict: jsonDict)
     }
 
-    static func buildDhipPacket(jsonDict: [String: Any]) -> Data {
+    nonisolated static func buildDhipPacket(jsonDict: [String: Any]) -> Data {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: jsonDict, options: []) else {
             return Data()
         }
@@ -270,7 +270,7 @@ final class DHDiscoverService: ObservableObject {
         return data
     }
 
-    static func parseJsonFromDhip(data: Data) -> [String: Any]? {
+    nonisolated static func parseJsonFromDhip(data: Data) -> [String: Any]? {
         guard data.count > 32,
               data.subdata(in: 4..<8) == Data([0x44, 0x48, 0x49, 0x50]) else {
             return nil
@@ -284,7 +284,7 @@ final class DHDiscoverService: ObservableObject {
         return (try? JSONSerialization.jsonObject(with: slice, options: [])) as? [String: Any]
     }
 
-    static func parseDevice(data: Data, senderIp: String, localSubnet: LocalNetworkInfo) -> LANDevice? {
+    nonisolated static func parseDevice(data: Data, senderIp: String, localSubnet: LocalNetworkInfo) -> LANDevice? {
         guard let obj = parseJsonFromDhip(data: data),
               let params = obj["params"] as? [String: Any],
               let dev = params["deviceInfo"] as? [String: Any] else {
@@ -353,7 +353,7 @@ final class DHDiscoverService: ObservableObject {
         )
     }
 
-    private static func sendUDP(packet: Data, to ip: String, port: UInt16, sock: Int32) {
+    nonisolated private static func sendUDP(packet: Data, to ip: String, port: UInt16, sock: Int32) {
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
