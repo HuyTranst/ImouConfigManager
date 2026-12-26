@@ -1,158 +1,405 @@
 import SwiftUI
 import Darwin
 
-// MARK: - 1. Quét IP (IP Scanner)
-struct IPScanHost: Identifiable {
-    let id = UUID()
-    let ip: String
-    let openPorts: [Int]
-    let latencyMs: Int
-}
-
+// MARK: - 1. Quét IP (IP Scanner - giống IpScanScreen & IpScanningScreen)
 struct IPScannerView: View {
-    @State private var prefix: String = NetworkInterfaceHelper.currentWiFiInfo().prefix
-    @State private var startHost: Int = 1
-    @State private var endHost: Int = 254
-    @State private var isScanning: Bool = false
-    @State private var progress: Double = 0
-    @State private var results: [IPScanHost] = []
-    @State private var scanTask: Task<Void, Never>?
+    @State private var startIP: String = "\(NetworkInterfaceHelper.currentWiFiInfo().prefix).1"
+    @State private var endIP: String = "\(NetworkInterfaceHelper.currentWiFiInfo().prefix).255"
+    @State private var errorMsg: String?
+    @State private var navigateToScan: Bool = false
 
-    private let checkPorts = [80, 37777, 554, 443]
+    private var parsedRange: (prefix: String, start: Int, end: Int)? {
+        guard NetworkInterfaceHelper.isValidIPv4(startIP),
+              NetworkInterfaceHelper.isValidIPv4(endIP) else {
+            return nil
+        }
+        let sParts = startIP.split(separator: ".").map(String.init)
+        let eParts = endIP.split(separator: ".").map(String.init)
+        guard sParts.count == 4, eParts.count == 4,
+              sParts.prefix(3).elementsEqual(eParts.prefix(3)),
+              let s = Int(sParts[3]), let e = Int(eParts[3]),
+              s <= e else {
+            return nil
+        }
+        return (sParts.prefix(3).joined(separator: "."), s, e)
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 12) {
-                HStack {
-                    Text("Dải mạng (Prefix)")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(ImouTheme.c40TextPrimary)
-                    Spacer()
-                    TextField("192.168.1", text: $prefix)
-                        .keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 140)
-                        .padding(8)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(ImouTheme.c54Background))
-                }
+        ZStack {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text("Trình quét IP")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(ImouTheme.c40TextPrimary)
+                            .padding(.top, 8)
 
-                HStack {
-                    Text("Từ .\(startHost) đến .\(endHost)")
-                        .font(.system(size: 14))
-                        .foregroundColor(ImouTheme.c41TextSecondary)
-                    Spacer()
-                    Button(isScanning ? "Dừng quét" : "Bắt đầu quét") {
-                        if isScanning {
-                            stopScan()
-                        } else {
-                            startScan()
+                        VStack(alignment: .leading, spacing: 14) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("IP bắt đầu")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(ImouTheme.c40TextPrimary)
+                                IPSegmentInputView(ipAddress: $startIP)
+                            }
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("IP kết thúc")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(ImouTheme.c40TextPrimary)
+                                IPSegmentInputView(ipAddress: $endIP)
+                            }
+                        }
+                        .padding(16)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+
+                        Text("Mặc định quét toàn bộ dải 1 – 255 trên mạng LAN hiện tại. Các IP đang hoạt động sẽ sáng đèn màu xanh.")
+                            .font(.system(size: 13))
+                            .foregroundColor(ImouTheme.c41TextSecondary)
+
+                        if let errorMsg {
+                            Text(errorMsg)
+                                .font(.system(size: 13))
+                                .foregroundColor(ImouTheme.c30Error)
                         }
                     }
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 18)
-                    .frame(height: 36)
-                    .background(Capsule().fill(isScanning ? ImouTheme.c30Error : ImouTheme.imouOrange))
+                    .padding(20)
                 }
+                .background(ImouTheme.c54Background)
 
-                if isScanning {
-                    ProgressView(value: progress)
-                        .tint(ImouTheme.imouOrange)
-                }
-            }
-            .padding(16)
-            .background(Color.white)
-
-            List(results) { host in
-                HStack {
-                    Image(systemName: "desktopcomputer")
-                        .foregroundColor(ImouTheme.primaryBlue)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(host.ip)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(ImouTheme.c40TextPrimary)
-                        Text("Cổng mở: \(host.openPorts.map(String.init).joined(separator: ", "))")
-                            .font(.system(size: 12))
-                            .foregroundColor(ImouTheme.c41TextSecondary)
+                Button("Bắt đầu quét") {
+                    guard parsedRange != nil else {
+                        errorMsg = "Vui lòng nhập dải IP hợp lệ (cùng 3 cụm đầu và IP bắt đầu ≤ IP kết thúc)."
+                        return
                     }
-                    Spacer()
-                    Text("\(host.latencyMs) ms")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(ImouTheme.successGreen)
+                    errorMsg = nil
+                    navigateToScan = true
                 }
-                .padding(.vertical, 4)
+                .buttonStyle(ImouPrimaryButtonStyle())
+                .padding(.horizontal, 24)
+                .padding(.vertical, 14)
+                .background(Color.white)
             }
-            .listStyle(.plain)
+
+            NavigationLink(
+                destination: Group {
+                    if let range = parsedRange {
+                        IPScanningResultView(
+                            prefix: range.prefix,
+                            startOctet: range.start,
+                            endOctet: range.end
+                        )
+                    }
+                },
+                isActive: $navigateToScan
+            ) { EmptyView() }
         }
-        .background(ImouTheme.c54Background)
         .navigationTitle("Quét IP")
         .navigationBarTitleDisplayMode(.inline)
-        .onDisappear { stopScan() }
     }
+}
 
-    private func startScan() {
-        stopScan()
-        results = []
-        progress = 0
-        isScanning = true
-        let targetPrefix = prefix
-        let s = max(1, min(254, startHost))
-        let e = max(s, min(254, endHost))
-        let total = Double(e - s + 1)
+final class IPGridScannerController: ObservableObject {
+    @Published var occupiedOctets: Set<Int> = []
+    @Published var scannedCount: Int = 0
+    @Published var isScanning: Bool = false
 
-        scanTask = Task.detached(priority: .userInitiated) {
-            var completed = 0
-            await withTaskGroup(of: IPScanHost?.self) { group in
-                for host in s...e {
-                    if Task.isCancelled { break }
-                    let ip = "\(targetPrefix).\(host)"
-                    group.addTask {
-                        await probeHost(ip: ip, ports: checkPorts)
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func start(prefix: String, startOctet: Int, endOctet: Int) {
+        stop()
+        DispatchQueue.main.async {
+            self.occupiedOctets = []
+            self.scannedCount = 0
+            self.isScanning = true
+        }
+        lock.lock()
+        cancelled = false
+        lock.unlock()
+
+        let totalRange = Array(startOctet...endOctet)
+        let queue = DispatchQueue(label: "com.imouconfig.ipscan", attributes: .concurrent)
+        let semaphore = DispatchSemaphore(value: 32)
+        let group = DispatchGroup()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+
+            // Gửi broadcast DHIP 37810 song song để bắt nhanh camera Imou/Dahua
+            self.probeDhipBroadcast(prefix: prefix)
+
+            for octet in totalRange {
+                self.lock.lock()
+                let isCancelled = self.cancelled
+                self.lock.unlock()
+                if isCancelled { break }
+
+                semaphore.wait()
+                group.enter()
+                queue.async {
+                    defer {
+                        semaphore.signal()
+                        group.leave()
                     }
-                    if host % 24 == 0 {
-                        for await item in group {
-                            completed += 1
-                            if let item {
-                                await MainActor.run { results.append(item) }
-                            }
-                            await MainActor.run { progress = Double(completed) / total }
+                    self.lock.lock()
+                    let aborted = self.cancelled
+                    self.lock.unlock()
+                    if aborted { return }
+
+                    let ip = "\(prefix).\(octet)"
+                    let alive = Self.isHostAliveFast(ip: ip)
+
+                    DispatchQueue.main.async {
+                        self.scannedCount += 1
+                        if alive {
+                            self.occupiedOctets.insert(octet)
                         }
                     }
                 }
-                for await item in group {
-                    completed += 1
-                    if let item {
-                        await MainActor.run { results.append(item) }
+            }
+
+            group.wait()
+            DispatchQueue.main.async {
+                self.isScanning = false
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.isScanning = false
+        }
+    }
+
+    private func probeDhipBroadcast(prefix: String) {
+        let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard sock >= 0 else { return }
+        defer { close(sock) }
+
+        var yes: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 0, tv_usec: 350_000)
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let pkt = DHDiscoverService.buildDhipSearchPacket()
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(37810).bigEndian
+        inet_pton(AF_INET, "\(prefix).255", &addr.sin_addr)
+
+        pkt.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
+                    sendto(sock, base, pkt.count, 0, ptr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let deadline = Date().addingTimeInterval(1.2)
+        while Date() < deadline {
+            var sender = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = withUnsafeMutablePointer(to: &sender) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
+                    recvfrom(sock, &buf, buf.count, 0, ptr, &len)
+                }
+            }
+            if n > 32 {
+                let senderIp = String(cString: inet_ntoa(sender.sin_addr))
+                let parts = senderIp.split(separator: ".")
+                if parts.count == 4,
+                   parts.prefix(3).joined(separator: ".") == prefix,
+                   let oct = Int(parts[3]) {
+                    DispatchQueue.main.async {
+                        self.occupiedOctets.insert(oct)
                     }
-                    await MainActor.run { progress = Double(completed) / total }
                 }
-            }
-            await MainActor.run {
-                results.sort {
-                    (NetworkInterfaceHelper.ipv4ToUInt32($0.ip) ?? 0) < (NetworkInterfaceHelper.ipv4ToUInt32($1.ip) ?? 0)
-                }
-                isScanning = false
             }
         }
     }
 
-    private func stopScan() {
-        scanTask?.cancel()
-        scanTask = nil
-        isScanning = false
-    }
-
-    private func probeHost(ip: String, ports: [Int]) async -> IPScanHost? {
-        let start = Date()
-        var open: [Int] = []
+    /// Kiểm tra host online cực nhanh: Port mở HOẶC thiết bị trả về TCP RST (ECONNREFUSED)
+    private static func isHostAliveFast(ip: String) -> Bool {
+        let ports: [UInt16] = [80, 37777, 443, 554]
         for port in ports {
-            if tcpConnect(ip: ip, port: UInt16(port), timeoutMs: 250) {
-                open.append(port)
+            let status = tcpProbeAlive(ip: ip, port: port, timeoutMs: 220)
+            if status {
+                return true
             }
         }
-        guard !open.isEmpty else { return nil }
-        let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
-        return IPScanHost(ip: ip, openPorts: open, latencyMs: ms)
+        return false
+    }
+
+    private static func tcpProbeAlive(ip: String, port: UInt16, timeoutMs: Int32) -> Bool {
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { return false }
+        defer { close(sock) }
+
+        let flags = fcntl(sock, F_GETFL, 0)
+        _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
+            return false
+        }
+
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        if res == 0 { return true }
+        if errno == ECONNREFUSED { return true }
+        if errno != EINPROGRESS { return false }
+
+        var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
+        let pollRes = poll(&pfd, 1, timeoutMs)
+        if pollRes <= 0 { return false }
+
+        var soError: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(sock, SOL_SOCKET, SO_ERROR, &soError, &len)
+        // 0 = cổng mở; ECONNREFUSED = thiết bị đang bật và từ chối cổng -> đều là ONLINE
+        return soError == 0 || soError == ECONNREFUSED
+    }
+}
+
+struct IPScanningResultView: View {
+    let prefix: String
+    let startOctet: Int
+    let endOctet: Int
+
+    @StateObject private var controller = IPGridScannerController()
+    @State private var selectedOctet: Int?
+
+    private var octets: [Int] { Array(startOctet...endOctet) }
+    private var occupiedCount: Int { controller.occupiedOctets.count }
+    private var freeCount: Int { max(0, octets.count - occupiedCount) }
+
+    private let occupiedColor = Color(hex: 0x13C69A)
+    private let occupiedBg = Color(hex: 0xE6F7F3)
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 7)
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                // Panel thống kê giống statusPanel trong IpScanningScreen
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("\(occupiedCount)")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundColor(occupiedColor)
+                        Text("IP đã dùng")
+                            .font(.system(size: 14))
+                            .foregroundColor(ImouTheme.c40TextPrimary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Rectangle()
+                        .fill(ImouTheme.dividerColor)
+                        .frame(width: 0.5, height: 40)
+                        .padding(.horizontal, 14)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("\(freeCount)")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundColor(ImouTheme.c40TextPrimary)
+                        Text("IP khả dụng")
+                            .font(.system(size: 14))
+                            .foregroundColor(ImouTheme.c40TextPrimary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white))
+
+                if controller.isScanning {
+                    HStack(spacing: 10) {
+                        ProgressView(value: Double(controller.scannedCount), total: Double(max(1, octets.count)))
+                            .tint(occupiedColor)
+                        Text("\(min(controller.scannedCount, octets.count))/\(octets.count)")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(ImouTheme.c41TextSecondary)
+                    }
+                    .padding(.horizontal, 4)
+                }
+
+                // Bảng lưới 7 cột hiển thị đủ 255 ô giống ipContentContainer
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text("\(prefix).X")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(ImouTheme.c40TextPrimary)
+                        Spacer()
+                        if !controller.isScanning {
+                            Button("Quét lại") {
+                                controller.start(prefix: prefix, startOctet: startOctet, endOctet: endOctet)
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(occupiedColor)
+                        }
+                    }
+
+                    LazyVGrid(columns: columns, spacing: 6) {
+                        ForEach(octets, id: \.self) { octet in
+                            let isOccupied = controller.occupiedOctets.contains(octet)
+                            Button {
+                                selectedOctet = octet
+                            } label: {
+                                Text("\(octet)")
+                                    .font(.system(size: 13, weight: isOccupied ? .bold : .medium))
+                                    .foregroundColor(isOccupied ? occupiedColor : ImouTheme.c41TextSecondary)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(isOccupied ? occupiedBg : ImouTheme.c54Background)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .stroke(isOccupied ? occupiedColor : ImouTheme.c54Background, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(15)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+        .background(ImouTheme.c54Background.ignoresSafeArea())
+        .navigationTitle(controller.isScanning ? "Đang quét…" : "Kết quả quét IP")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            controller.start(prefix: prefix, startOctet: startOctet, endOctet: endOctet)
+        }
+        .onDisappear {
+            controller.stop()
+        }
+        .alert("Thông tin IP", isPresented: Binding(
+            get: { selectedOctet != nil },
+            set: { if !$0 { selectedOctet = nil } }
+        )) {
+            Button("Đóng", role: .cancel) {}
+        } message: {
+            if let oct = selectedOctet {
+                let alive = controller.occupiedOctets.contains(oct)
+                Text("\(prefix).\(oct)\nTrạng thái: \(alive ? "Đang hoạt động (Online)" : "Khả dụng (Chưa sử dụng)")")
+            }
+        }
     }
 }
 
