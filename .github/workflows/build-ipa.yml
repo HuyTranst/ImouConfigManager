@@ -1,0 +1,63 @@
+name: Build Unsigned IPA (TrollStore)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned xcarchive
+        run: |
+          xcodebuild \
+            -project ImouConfigManager.xcodeproj \
+            -scheme ImouConfigManager \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath build/ImouConfigManager.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package IPA for TrollStore
+        run: |
+          mkdir -p build/Payload
+          cp -r "build/ImouConfigManager.xcarchive/Products/Applications/ImouConfigManager.app" build/Payload/
+          cd build
+          zip -r -9 ImouConfigManager.ipa Payload
+          ls -lh ImouConfigManager.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImouConfigManager-TrollStore-IPA
+          path: build/ImouConfigManager.ipa
+
+      - name: Create or Update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: ImouConfigManager v1.0.${{ github.run_number }} (TrollStore)
+          body: |
+            Bản build tự động **ImouConfigManager (Dễ Cấu Hình)** dành cho iOS cài đặt qua **TrollStore** (không cần chữ ký, không cần tài khoản nhà phát triển).
+          files: build/ImouConfigManager.ipa
+          draft: false
+          prerelease: false
