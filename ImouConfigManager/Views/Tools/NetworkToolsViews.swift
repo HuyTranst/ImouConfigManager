@@ -98,8 +98,39 @@ struct IPScannerView: View {
     }
 }
 
+enum ScannedDeviceKind: String {
+    case imou = "Imou"
+    case dahua = "Dahua"
+    case router = "Router"
+    case other = "Thiết bị"
+
+    var iconName: String {
+        switch self {
+        case .imou: return "video.fill"
+        case .dahua: return "web.camera.fill"
+        case .router: return "wifi.router.fill"
+        case .other: return "desktopcomputer"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .imou: return ImouTheme.imouOrange
+        case .dahua: return ImouTheme.primaryBlue
+        case .router: return Color(hex: 0x8B5CF6)
+        case .other: return Color(hex: 0x13C69A)
+        }
+    }
+
+    var bgColor: Color {
+        tintColor.opacity(0.12)
+    }
+}
+
 final class IPGridScannerController: ObservableObject {
     @Published var occupiedOctets: Set<Int> = []
+    @Published var deviceKinds: [Int: ScannedDeviceKind] = [:]
+    @Published var discoveredDevices: [Int: LANDevice] = [:]
     @Published var scannedCount: Int = 0
     @Published var isScanning: Bool = false
 
@@ -110,6 +141,8 @@ final class IPGridScannerController: ObservableObject {
         stop()
         DispatchQueue.main.async {
             self.occupiedOctets = []
+            self.deviceKinds = [:]
+            self.discoveredDevices = [:]
             self.scannedCount = 0
             self.isScanning = true
         }
@@ -125,9 +158,10 @@ final class IPGridScannerController: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
 
-            // Gửi broadcast DHIP 37810 song song để bắt nhanh camera Imou/Dahua
+            // 1. Gửi broadcast DHIP 37810 song song để nhận diện ngay Imou / Dahua
             self.probeDhipBroadcast(prefix: prefix)
 
+            // 2. Quét từng IP trên toàn dải bằng TCP non-blocking + phân loại Router/Camera/Other
             for octet in totalRange {
                 self.lock.lock()
                 let isCancelled = self.cancelled
@@ -149,10 +183,35 @@ final class IPGridScannerController: ObservableObject {
                     let ip = "\(prefix).\(octet)"
                     let alive = Self.isHostAliveFast(ip: ip)
 
-                    DispatchQueue.main.async {
-                        self.scannedCount += 1
-                        if alive {
+                    if alive {
+                        // Thử hỏi DHIP unicast nếu chưa có thông tin camera tại octet này
+                        var foundDev: LANDevice? = nil
+                        if Self.tcpProbeAlive(ip: ip, port: 37777, timeoutMs: 150) || Self.tcpProbeAlive(ip: ip, port: 80, timeoutMs: 150) {
+                            foundDev = DHDiscoverService.probeSingleDevice(ip: ip, timeoutSec: 0.45)
+                        }
+
+                        let detectedKind: ScannedDeviceKind
+                        if let dev = foundDev {
+                            detectedKind = (dev.brand == .imou) ? .imou : .dahua
+                        } else if Self.isLikelyRouter(ip: ip, octet: octet) {
+                            detectedKind = .router
+                        } else {
+                            detectedKind = .other
+                        }
+
+                        DispatchQueue.main.async {
+                            self.scannedCount += 1
                             self.occupiedOctets.insert(octet)
+                            if let dev = foundDev {
+                                self.discoveredDevices[octet] = dev
+                                self.deviceKinds[octet] = (dev.brand == .imou) ? .imou : .dahua
+                            } else if self.deviceKinds[octet] == nil {
+                                self.deviceKinds[octet] = detectedKind
+                            }
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            self.scannedCount += 1
                         }
                     }
                 }
@@ -200,6 +259,7 @@ final class IPGridScannerController: ObservableObject {
             }
         }
 
+        let localInfo = NetworkInterfaceHelper.currentWiFiInfo()
         var buf = [UInt8](repeating: 0, count: 4096)
         let deadline = Date().addingTimeInterval(1.2)
         while Date() < deadline {
@@ -211,25 +271,38 @@ final class IPGridScannerController: ObservableObject {
                 }
             }
             if n > 32 {
+                let data = Data(buf[0..<n])
                 let senderIp = String(cString: inet_ntoa(sender.sin_addr))
-                let parts = senderIp.split(separator: ".")
+                let parsed = DHDiscoverService.parseDevice(data: data, senderIp: senderIp, localSubnet: localInfo)
+                let targetIp = parsed?.ip ?? senderIp
+                let parts = targetIp.split(separator: ".")
                 if parts.count == 4,
                    parts.prefix(3).joined(separator: ".") == prefix,
                    let oct = Int(parts[3]) {
                     DispatchQueue.main.async {
                         self.occupiedOctets.insert(oct)
+                        if let dev = parsed {
+                            self.discoveredDevices[oct] = dev
+                            self.deviceKinds[oct] = (dev.brand == .imou) ? .imou : .dahua
+                        }
                     }
                 }
             }
         }
     }
 
+    private static func isLikelyRouter(ip: String, octet: Int) -> Bool {
+        if octet == 1 || octet == 254 {
+            return true
+        }
+        return tcpProbeAlive(ip: ip, port: 53, timeoutMs: 140)
+    }
+
     /// Kiểm tra host online cực nhanh: Port mở HOẶC thiết bị trả về TCP RST (ECONNREFUSED)
     private static func isHostAliveFast(ip: String) -> Bool {
         let ports: [UInt16] = [80, 37777, 443, 554]
         for port in ports {
-            let status = tcpProbeAlive(ip: ip, port: port, timeoutMs: 220)
-            if status {
+            if tcpProbeAlive(ip: ip, port: port, timeoutMs: 220) {
                 return true
             }
         }
@@ -269,8 +342,107 @@ final class IPGridScannerController: ObservableObject {
         var soError: Int32 = 0
         var len = socklen_t(MemoryLayout<Int32>.size)
         getsockopt(sock, SOL_SOCKET, SO_ERROR, &soError, &len)
-        // 0 = cổng mở; ECONNREFUSED = thiết bị đang bật và từ chối cổng -> đều là ONLINE
         return soError == 0 || soError == ECONNREFUSED
+    }
+}
+
+struct ScannedHostDetailSheet: View {
+    let ip: String
+    let kind: ScannedDeviceKind
+    let initialDevice: LANDevice?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var device: LANDevice?
+    @State private var isProbing: Bool = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section("Trạng thái") {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(kind.bgColor)
+                                .frame(width: 44, height: 44)
+                            Image(systemName: kind.iconName)
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundColor(kind.tintColor)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(ip)
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundColor(ImouTheme.c40TextPrimary)
+                            Text("Loại thiết bị: \(kind.rawValue)")
+                                .font(.system(size: 13))
+                                .foregroundColor(kind.tintColor)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if isProbing {
+                    Section("Đang lấy thông số camera…") {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Đang truy vấn Tên, SN, MAC qua DHIP…")
+                                .font(.system(size: 14))
+                                .foregroundColor(ImouTheme.c41TextSecondary)
+                        }
+                    }
+                } else if let dev = device {
+                    Section("Thông số thiết bị \(dev.brand.rawValue)") {
+                        detailRow("Tên thiết bị", dev.displayName)
+                        detailRow("Hãng", dev.brand.rawValue)
+                        detailRow("Số seri (SN)", dev.serialNo)
+                        detailRow("Địa chỉ MAC", dev.mac.isEmpty ? "—" : dev.mac)
+                        detailRow("Địa chỉ IP", dev.ip)
+                        detailRow("Trạng thái", dev.isInitialized ? "Đã khởi tạo" : "Chưa khởi tạo")
+                        if !dev.version.isEmpty {
+                            detailRow("Phiên bản", dev.version)
+                        }
+                    }
+                } else if kind == .imou || kind == .dahua {
+                    Section {
+                        Text("Không nhận được phản hồi thông số chi tiết từ thiết bị này.")
+                            .font(.system(size: 14))
+                            .foregroundColor(ImouTheme.c41TextSecondary)
+                    }
+                }
+            }
+            .navigationTitle("Chi tiết IP")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+            .onAppear {
+                device = initialDevice
+                if device == nil && (kind == .imou || kind == .dahua) {
+                    isProbing = true
+                    Task.detached(priority: .userInitiated) {
+                        let fetched = DHDiscoverService.probeSingleDevice(ip: ip, timeoutSec: 1.5)
+                        await MainActor.run {
+                            self.device = fetched
+                            self.isProbing = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func detailRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+                .foregroundColor(ImouTheme.c41TextSecondary)
+            Spacer()
+            Text(value)
+                .foregroundColor(ImouTheme.c40TextPrimary)
+                .fontWeight(.medium)
+                .textSelection(.enabled)
+        }
+        .font(.system(size: 14))
     }
 }
 
@@ -280,19 +452,22 @@ struct IPScanningResultView: View {
     let endOctet: Int
 
     @StateObject private var controller = IPGridScannerController()
-    @State private var selectedOctet: Int?
+    @State private var hideOffline: Bool = false
+    @State private var inspectedOctet: Int?
 
-    private var octets: [Int] { Array(startOctet...endOctet) }
+    private var allOctets: [Int] { Array(startOctet...endOctet) }
+    private var displayedOctets: [Int] {
+        hideOffline ? allOctets.filter { controller.occupiedOctets.contains($0) } : allOctets
+    }
     private var occupiedCount: Int { controller.occupiedOctets.count }
-    private var freeCount: Int { max(0, octets.count - occupiedCount) }
+    private var freeCount: Int { max(0, allOctets.count - occupiedCount) }
 
     private let occupiedColor = Color(hex: 0x13C69A)
-    private let occupiedBg = Color(hex: 0xE6F7F3)
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 7)
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 // Panel thống kê giống statusPanel trong IpScanningScreen
                 HStack(spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -325,22 +500,53 @@ struct IPScanningResultView: View {
 
                 if controller.isScanning {
                     HStack(spacing: 10) {
-                        ProgressView(value: Double(controller.scannedCount), total: Double(max(1, octets.count)))
+                        ProgressView(value: Double(controller.scannedCount), total: Double(max(1, allOctets.count)))
                             .tint(occupiedColor)
-                        Text("\(min(controller.scannedCount, octets.count))/\(octets.count)")
+                        Text("\(min(controller.scannedCount, allOctets.count))/\(allOctets.count)")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(ImouTheme.c41TextSecondary)
                     }
                     .padding(.horizontal, 4)
                 }
 
-                // Bảng lưới 7 cột hiển thị đủ 255 ô giống ipContentContainer
+                // Chú thích Icon (Imou / Dahua / Router / Khác)
+                HStack(spacing: 14) {
+                    legendItem(.imou)
+                    legendItem(.dahua)
+                    legendItem(.router)
+                    legendItem(.other)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white))
+
+                // Bảng lưới 7 cột hiển thị đủ 255 ô + nút Ẩn IP offline
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack {
+                    HStack(spacing: 10) {
                         Text("\(prefix).X")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(ImouTheme.c40TextPrimary)
+
                         Spacer()
+
+                        Button {
+                            hideOffline.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: hideOffline ? "eye.slash.fill" : "eye.fill")
+                                    .font(.system(size: 11))
+                                Text(hideOffline ? "Hiện tất cả" : "Ẩn IP offline")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(hideOffline ? .white : ImouTheme.primaryBlue)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule().fill(hideOffline ? ImouTheme.primaryBlue : ImouTheme.primaryBlue.opacity(0.12))
+                            )
+                        }
+
                         if !controller.isScanning {
                             Button("Quét lại") {
                                 controller.start(prefix: prefix, startOctet: startOctet, endOctet: endOctet)
@@ -350,27 +556,45 @@ struct IPScanningResultView: View {
                         }
                     }
 
-                    LazyVGrid(columns: columns, spacing: 6) {
-                        ForEach(octets, id: \.self) { octet in
-                            let isOccupied = controller.occupiedOctets.contains(octet)
-                            Button {
-                                selectedOctet = octet
-                            } label: {
-                                Text("\(octet)")
-                                    .font(.system(size: 13, weight: isOccupied ? .bold : .medium))
-                                    .foregroundColor(isOccupied ? occupiedColor : ImouTheme.c41TextSecondary)
+                    if displayedOctets.isEmpty {
+                        Text("Chưa có IP nào đang hoạt động.")
+                            .font(.system(size: 13))
+                            .foregroundColor(ImouTheme.c41TextSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 20)
+                    } else {
+                        LazyVGrid(columns: columns, spacing: 6) {
+                            ForEach(displayedOctets, id: \.self) { octet in
+                                let isOccupied = controller.occupiedOctets.contains(octet)
+                                let kind = controller.deviceKinds[octet] ?? .other
+                                Button {
+                                    if isOccupied {
+                                        inspectedOctet = octet
+                                    }
+                                } label: {
+                                    VStack(spacing: 2) {
+                                        if isOccupied {
+                                            Image(systemName: kind.iconName)
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundColor(kind.tintColor)
+                                        }
+                                        Text("\(octet)")
+                                            .font(.system(size: 12, weight: isOccupied ? .bold : .medium))
+                                            .foregroundColor(isOccupied ? kind.tintColor : ImouTheme.c41TextSecondary)
+                                    }
                                     .frame(maxWidth: .infinity)
-                                    .frame(height: 40)
+                                    .frame(height: 44)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 5)
-                                            .fill(isOccupied ? occupiedBg : ImouTheme.c54Background)
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .fill(isOccupied ? kind.bgColor : ImouTheme.c54Background)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 5)
-                                            .stroke(isOccupied ? occupiedColor : ImouTheme.c54Background, lineWidth: 1)
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(isOccupied ? kind.tintColor : ImouTheme.c54Background, lineWidth: 1)
                                     )
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -389,16 +613,28 @@ struct IPScanningResultView: View {
         .onDisappear {
             controller.stop()
         }
-        .alert("Thông tin IP", isPresented: Binding(
-            get: { selectedOctet != nil },
-            set: { if !$0 { selectedOctet = nil } }
+        .sheet(isPresented: Binding(
+            get: { inspectedOctet != nil },
+            set: { if !$0 { inspectedOctet = nil } }
         )) {
-            Button("Đóng", role: .cancel) {}
-        } message: {
-            if let oct = selectedOctet {
-                let alive = controller.occupiedOctets.contains(oct)
-                Text("\(prefix).\(oct)\nTrạng thái: \(alive ? "Đang hoạt động (Online)" : "Khả dụng (Chưa sử dụng)")")
+            if let oct = inspectedOctet {
+                ScannedHostDetailSheet(
+                    ip: "\(prefix).\(oct)",
+                    kind: controller.deviceKinds[oct] ?? .other,
+                    initialDevice: controller.discoveredDevices[oct]
+                )
             }
+        }
+    }
+
+    private func legendItem(_ kind: ScannedDeviceKind) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: kind.iconName)
+                .font(.system(size: 11))
+                .foregroundColor(kind.tintColor)
+            Text(kind.rawValue)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(ImouTheme.c40TextPrimary)
         }
     }
 }

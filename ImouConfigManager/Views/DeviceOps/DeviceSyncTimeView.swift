@@ -62,6 +62,15 @@ struct DeviceSyncTimeView: View {
                             }
                         }
                         .background(Color.white)
+
+                        HStack(spacing: 8) {
+                            Image(systemName: "clock.badge.checkmark.fill")
+                                .foregroundColor(ImouTheme.primaryBlue)
+                            Text("Tự động bật đồng bộ NTP (pool.ntp.org) và đặt múi giờ UTC+07:00.")
+                                .font(.system(size: 13))
+                                .foregroundColor(ImouTheme.c41TextSecondary)
+                        }
+                        .padding(.horizontal, 24)
                     }
                 }
                 .background(ImouTheme.c54Background)
@@ -96,9 +105,9 @@ struct DeviceSyncTimeView: View {
                 let dev = batchItems[idx].device
                 do {
                     let rpc = try await DahuaRPC2Client.shared.login(ip: dev.ip, port: dev.httpPort, password: password)
-                    try await DahuaRPC2Client.shared.syncTime(rpc: rpc, date: targetDate)
+                    try await DahuaRPC2Client.shared.syncTime(rpc: rpc, date: targetDate, enableNTPPlus7: true)
                     await MainActor.run {
-                        batchItems[idx].state = .success("Đã đồng bộ thời gian")
+                        batchItems[idx].state = .success("Đã đồng bộ giờ, bật NTP & múi giờ +7")
                     }
                 } catch {
                     await MainActor.run {

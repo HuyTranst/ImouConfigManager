@@ -144,19 +144,55 @@ struct DeviceModifyIPView: View {
             for idx in batchItems.indices {
                 let dev = batchItems[idx].device
                 let targetIP = dhcpEnabled ? dev.ip : (NetworkInterfaceHelper.incrementIP(startIP, by: idx) ?? startIP)
-                let (ok, msg) = await DHDiscoverService.modifyDeviceIP(
-                    device: dev,
-                    password: password,
-                    newIP: targetIP,
-                    subnetMask: subnetMask,
-                    gateway: gateway,
-                    dhcp: dhcpEnabled
-                )
-                await MainActor.run {
-                    if ok {
-                        batchItems[idx].state = .success(dhcpEnabled ? "Đã bật DHCP" : "IP mới: \(targetIP)")
+
+                var success = false
+                var lastError: String?
+
+                for attempt in 1...5 {
+                    let (ok, msg) = await DHDiscoverService.modifyDeviceIP(
+                        device: dev,
+                        password: password,
+                        newIP: targetIP,
+                        subnetMask: subnetMask,
+                        gateway: gateway,
+                        dhcp: dhcpEnabled
+                    )
+                    if !ok {
+                        lastError = msg
+                    }
+
+                    if dhcpEnabled {
+                        if ok {
+                            success = true
+                            await MainActor.run {
+                                batchItems[idx].state = .success("Đã bật DHCP (lần \(attempt))")
+                            }
+                            break
+                        }
                     } else {
-                        batchItems[idx].state = .failed(msg ?? "Sửa đổi IP thất bại.")
+                        // Chờ thiết bị áp dụng IP mới rồi kiểm tra xác nhận
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        let verified = await DHDiscoverService.verifyDeviceIP(mac: dev.mac, expectedIP: targetIP)
+                        if verified {
+                            success = true
+                            await MainActor.run {
+                                batchItems[idx].state = .success("IP mới: \(targetIP) (đã xác nhận lần \(attempt))")
+                            }
+                            break
+                        }
+                    }
+
+                    if attempt < 5 {
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                    }
+                }
+
+                if !success {
+                    await MainActor.run {
+                        let fallback = dhcpEnabled
+                            ? (lastError ?? "Bật DHCP thất bại sau 5 lần thử.")
+                            : (lastError ?? "Đã thử 5 lần nhưng chưa xác nhận được IP mới \(targetIP).")
+                        batchItems[idx].state = .failed(fallback)
                     }
                 }
             }

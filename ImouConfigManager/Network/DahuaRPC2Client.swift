@@ -113,12 +113,51 @@ final class DahuaRPC2Client {
         SavedPasswordStore.lastPassword = newPassword
     }
 
-    func syncTime(rpc: RPC2Session, date: Date) async throws {
+    func syncTime(rpc: RPC2Session, date: Date, enableNTPPlus7: Bool = true) async throws {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        if enableNTPPlus7 {
+            formatter.timeZone = TimeZone(secondsFromGMT: 7 * 3600)
+        }
         let timeStr = formatter.string(from: date)
 
         let url = URL(string: "http://\(rpc.ip):\(rpc.port)/RPC2")!
+
+        if enableNTPPlus7 {
+            // 1. Đặt múi giờ UTC+07:00 (Index 20 trên chuẩn Dahua/Imou: Bangkok, Hanoi, Jakarta)
+            let tzBody: [String: Any] = [
+                "method": "configManager.setConfig",
+                "params": [
+                    "name": "Locales",
+                    "table": [
+                        "TimeZone": 20
+                    ]
+                ],
+                "id": nextId(),
+                "session": rpc.sessionId
+            ]
+            _ = try? await postJSON(url: url, body: tzBody)
+
+            // 2. Bật đồng bộ NTP tự động
+            let ntpBody: [String: Any] = [
+                "method": "configManager.setConfig",
+                "params": [
+                    "name": "NTP",
+                    "table": [
+                        "Enable": true,
+                        "Address": "pool.ntp.org",
+                        "Port": 123,
+                        "UpdatePeriod": 60,
+                        "TimeZone": 20
+                    ]
+                ],
+                "id": nextId(),
+                "session": rpc.sessionId
+            ]
+            _ = try? await postJSON(url: url, body: ntpBody)
+        }
+
+        // 3. Đồng bộ thời gian ngay lập tức
         let body: [String: Any] = [
             "method": "global.setCurrentTime",
             "params": ["time": timeStr],

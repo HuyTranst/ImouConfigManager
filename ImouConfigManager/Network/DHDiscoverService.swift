@@ -191,6 +191,57 @@ final class DHDiscoverService: ObservableObject {
         }.value
     }
 
+    /// Gửi DHIP search tới 1 IP cụ thể để lấy thông số Tên, SN, MAC, Hãng
+    nonisolated static func probeSingleDevice(ip: String, timeoutSec: Double = 1.6) -> LANDevice? {
+        let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard sock >= 0 else { return nil }
+        defer { close(sock) }
+
+        var yes: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 0, tv_usec: 350_000)
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let packet = buildDhipSearchPacket()
+        sendUDP(packet: packet, to: ip, port: 37810, sock: sock)
+        sendUDP(packet: packet, to: "255.255.255.255", port: 37810, sock: sock)
+
+        let localInfo = NetworkInterfaceHelper.currentWiFiInfo()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while Date() < deadline {
+            var senderAddr = sockaddr_in()
+            var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let received = withUnsafeMutablePointer(to: &senderAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { addrPtr in
+                    recvfrom(sock, &buffer, buffer.count, 0, addrPtr, &addrLen)
+                }
+            }
+            if received > 32 {
+                let data = Data(buffer[0..<received])
+                let senderIp = String(cString: inet_ntoa(senderAddr.sin_addr))
+                if let dev = parseDevice(data: data, senderIp: senderIp, localSubnet: localInfo),
+                   dev.ip == ip || senderIp == ip {
+                    return dev
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Kiểm tra xác nhận thiết bị đã chuyển sang expectedIP chưa
+    nonisolated static func verifyDeviceIP(mac: String, expectedIP: String) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            if let dev = probeSingleDevice(ip: expectedIP, timeoutSec: 1.8) {
+                if mac.isEmpty || dev.mac.isEmpty {
+                    return dev.ip == expectedIP
+                }
+                return dev.ip == expectedIP && dev.mac.caseInsensitiveCompare(mac) == .orderedSame
+            }
+            return false
+        }.value
+    }
+
     nonisolated private static func sendDhipCommandAndWaitReply(
         payload: [String: Any],
         targetIP: String,
